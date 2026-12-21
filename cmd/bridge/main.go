@@ -186,7 +186,7 @@ func run() (rc, bool) {
 	// anyway.
 	outer := &repo{dir: cfg.repoDir}
 	trigger := decideCycle(time.Now(), markerTime(cfg.attemptMarker), markerTime(cfg.successMarker),
-		cfg.syncInterval, force, func() (cycleTrigger, error) {
+		attemptWasRetry(cfg.attemptMarker), cfg.syncInterval, force, func() (cycleTrigger, error) {
 			return probeRemotes(cfg, outer)
 		})
 	if trigger == triggerNone {
@@ -196,7 +196,7 @@ func run() (rc, bool) {
 		return rcOK, false
 	}
 	logInfo("starting cycle (%s)", trigger)
-	cfg.markAttempt()
+	cfg.markAttempt(trigger)
 
 	return (&cycle{cfg: cfg, outer: outer}).run(), true
 }
@@ -222,11 +222,13 @@ func parseArgs(args []string) (force, ok bool) {
 	return force, true
 }
 
-// markAttempt records that a cycle is starting. Not fatal if it fails: the
-// marker is a timer, not state the cycle reads. But without it every later
-// tick reads "overdue" and starts a cycle, so it is worth a line in the log.
-func (c config) markAttempt() {
-	if err := os.WriteFile(c.attemptMarker, []byte(timestamp()+"\n"), 0o644); err != nil {
+// markAttempt records that a cycle is starting, and why. Not fatal if it
+// fails: the marker is a timer, not state the cycle reads. But without it
+// every later tick reads "overdue" and starts a cycle, so it is worth a line
+// in the log. The trigger is written after the timestamp so the next tick can
+// tell an early retry from any other attempt (see attemptWasRetry).
+func (c config) markAttempt(trigger cycleTrigger) {
+	if err := os.WriteFile(c.attemptMarker, []byte(timestamp()+" "+string(trigger)+"\n"), 0o644); err != nil {
 		logWarn("could not write %s (volume permissions?) — every tick will run a full cycle until it can be written: %v", c.attemptMarker, err)
 	}
 }

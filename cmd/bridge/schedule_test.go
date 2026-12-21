@@ -9,7 +9,7 @@ import (
 )
 
 // A tick decides once, cheaply, whether to pay for a full cycle. These are the
-// cases that decide it — including the two that exist only to stop a failing
+// cases that decide it — including the ones that exist only to stop a failing
 // bridge from cycling once a minute forever.
 func TestDecideCycle(t *testing.T) {
 	const floor = 15 * time.Minute
@@ -31,6 +31,7 @@ func TestDecideCycle(t *testing.T) {
 		name        string
 		lastAttempt time.Time
 		lastSuccess time.Time
+		wasRetry    bool
 		floor       time.Duration
 		force       bool
 		probe       func() (cycleTrigger, error)
@@ -81,9 +82,33 @@ func TestDecideCycle(t *testing.T) {
 		{
 			// The failed cycle may never have reached the fetch that advances
 			// origin/main, so the probe would answer "moved" every tick.
-			name:        "last cycle failed: only the floor may retry",
+			name:        "last cycle failed moments ago: wait, and don't probe",
 			lastAttempt: ago(time.Minute), lastSuccess: ago(30 * time.Minute),
 			floor: floor, probe: never, want: triggerNone,
+		},
+		{
+			// A stalled `ob sync` or a GitHub blip: the next attempt nearly
+			// always works, so it shouldn't wait out the floor.
+			name:        "last cycle failed retryAfter ago: one early retry",
+			lastAttempt: ago(retryAfter), lastSuccess: ago(16 * time.Minute),
+			floor: floor, probe: never, want: triggerRetry,
+		},
+		{
+			name:        "the early retry failed too: only the floor may try again",
+			lastAttempt: ago(5 * time.Minute), lastSuccess: ago(30 * time.Minute),
+			wasRetry: true, floor: floor, probe: never, want: triggerNone,
+		},
+		{
+			name:        "the early retry failed and the floor elapsed: scheduled",
+			lastAttempt: ago(floor), lastSuccess: ago(30 * time.Minute),
+			wasRetry: true, floor: floor, probe: never, want: triggerScheduled,
+		},
+		{
+			// A retry that succeeded leaves no trace: the marker still says
+			// "retry", but success after it puts the tick back on the probe.
+			name:        "the early retry succeeded: back to probing",
+			lastAttempt: ago(5 * time.Minute), lastSuccess: ago(4 * time.Minute),
+			wasRetry: true, floor: floor, probe: moved, want: triggerRemote,
 		},
 		{
 			// mtime carries sub-second precision so this is vanishingly rare,
@@ -97,7 +122,7 @@ func TestDecideCycle(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := decideCycle(now, tc.lastAttempt, tc.lastSuccess, tc.floor, tc.force, tc.probe)
+			got := decideCycle(now, tc.lastAttempt, tc.lastSuccess, tc.wasRetry, tc.floor, tc.force, tc.probe)
 			if got != tc.want {
 				t.Errorf("decideCycle = %q, want %q", got, tc.want)
 			}
@@ -197,6 +222,39 @@ func TestMarkerTime(t *testing.T) {
 	// by an older image (or truncated) must still be a usable timer.
 	if got := markerTime(marker); got.IsZero() {
 		t.Error("markerTime(present) = zero time, want its mtime")
+	}
+}
+
+// The attempt marker records what started the cycle, and the next tick reads
+// back exactly one thing from it: whether that was the early retry.
+func TestAttemptWasRetry(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config{attemptMarker: filepath.Join(dir, ".last-attempt")}
+
+	if attemptWasRetry(cfg.attemptMarker) {
+		t.Error("absent marker reads as a retry")
+	}
+	for _, tc := range []struct {
+		trigger cycleTrigger
+		want    bool
+	}{
+		{triggerScheduled, false},
+		{triggerRemote, false},
+		{"submodule Shared: origin/main moved", false},
+		{triggerRetry, true},
+	} {
+		cfg.markAttempt(tc.trigger)
+		if got := attemptWasRetry(cfg.attemptMarker); got != tc.want {
+			t.Errorf("after markAttempt(%q): attemptWasRetry = %v, want %v", tc.trigger, got, tc.want)
+		}
+	}
+
+	// A marker from an older image holds only a timestamp.
+	if err := os.WriteFile(cfg.attemptMarker, []byte("2026-08-30T12:00:00Z\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if attemptWasRetry(cfg.attemptMarker) {
+		t.Error("timestamp-only marker reads as a retry")
 	}
 }
 

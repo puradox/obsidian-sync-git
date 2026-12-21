@@ -45,6 +45,7 @@ export GIT_CONFIG_NOSYSTEM=1
 cat > "$T/bin/ob" <<'EOF'
 #!/bin/sh
 echo "ob $*" >> "${OB_LOG:?}"
+[ -z "${OB_FAIL:-}" ] || exit 1   # stand-in for a stalled sync-server connection
 exit 0
 EOF
 cat > "$T/bin/commit-message" <<'EOF'
@@ -406,6 +407,33 @@ check "caught up again: no further cycle"              not_cycled
 if tick --bogus; then fail "an unknown flag is rejected"; else pass "an unknown flag is rejected"; fi
 check "the unknown flag is named"                      logged "unknown argument"
 check "the unknown flag did not cycle"                 not_cycled
+
+# A failed cycle gets one early retry, then waits for the floor. The markers
+# are backdated rather than slept on: retryAfter is minutes. The success
+# marker goes back further than the attempt marker, or the failed cycle
+# would read as a success.
+backdate() {   # backdate FILE SECONDS
+  perl -e 'my $t = time - $ARGV[1]; utime $t, $t, $ARGV[0] or die "$!\n"' "$1" "$2"
+}
+printf '\n== early retry after a failed cycle\n'
+
+if OB_FAIL=1 tick --now; then fail "a failing cycle exits non-zero"; else pass "a failing cycle exits non-zero"; fi
+backdate "$SUCCESS_MARKER" 1200
+backdate "$ATTEMPT_MARKER" 180
+if OB_FAIL=1 tick; then fail "the failing retry exits non-zero"; else pass "the failing retry exits non-zero"; fi
+check "failed cycle: retried before the floor"         cycled
+check "the retry says why"                             logged "retrying the failed cycle"
+backdate "$ATTEMPT_MARKER" 180
+check "tick after a failed retry exits 0"              tick
+check "the retry failed too: no third try before the floor" not_cycled
+
+if OB_FAIL=1 tick --now; then fail "another failing cycle exits non-zero"; else pass "another failing cycle exits non-zero"; fi
+backdate "$SUCCESS_MARKER" 1200
+backdate "$ATTEMPT_MARKER" 180
+check "a retry that works exits 0"                     tick
+check "it was the retry"                               logged "retrying the failed cycle"
+check "tick after the retry worked exits 0"            tick
+check "healed: no further cycle"                       not_cycled
 
 # (The name-transform / URL-parsing unit checks live in cmd/bridge/*_test.go.)
 

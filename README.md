@@ -148,7 +148,7 @@ services:
       # Sync once immediately when the container starts.
       # RUN_ON_START: "true"
 
-      # Kill a single sync that stalls this long (seconds) and retry next tick —
+      # Kill a single sync that stalls this long (seconds) and retry shortly —
       # guards against the sync engine hanging on a half-open connection. Raise
       # only for very large vaults — and then also extend the healthcheck
       # start_period so a long first sync isn't flagged unhealthy.
@@ -236,7 +236,7 @@ Everything is configured in `docker-compose.yml` (step 4).
 | `HEARTBEAT_TIMEOUT` | | `10` | Seconds to wait for that monitor. A monitor that is slow or down never affects the sync cycle. |
 | `HEALTH_STALE_SECONDS` | | 2× the sync interval | Seconds without a successful sync before Docker reports `unhealthy`. Set it (≈2× your interval) if `CRON_SCHEDULE` isn't every-N-minutes. |
 | `RUN_ON_START` | | `true` | Sync once immediately when the container starts. |
-| `OB_SYNC_TIMEOUT` | | `300` | Seconds a single `ob sync` may run before it's killed and retried next tick. Guards against the sync engine stalling on a half-open connection. Raise it only for very large vaults. |
+| `OB_SYNC_TIMEOUT` | | `300` | Seconds a single `ob sync` may run before it's killed and the cycle retried ([details](#how-syncing-works)). Guards against the sync engine stalling on a half-open connection. Raise it only for very large vaults. |
 | `BRIDGE_CYCLE_TIMEOUT` | | `2×OB_SYNC_TIMEOUT + 300` | Outer cap, in seconds, on a whole sync cycle. Safety net above `OB_SYNC_TIMEOUT`; keep it comfortably larger. If you raise either timeout, also extend the healthcheck `start_period` (16m by default) in compose so a long first sync isn't flagged unhealthy. |
 | `OBSIDIAN_CONFIG_DIR` | | `.obsidian` | Only if your vault uses a different config folder. |
 | `OBSIDIAN_DEVICE_NAME` | | — | Device name shown in Obsidian Sync's version history. |
@@ -351,8 +351,14 @@ The bridge deliberately has no notification settings of its own — Kuma already
 does that job, and does it in a UI:
 
 - **Retries** is your failure threshold. `0` pages you on the very first failed
-  cycle; `2` waits for three in a row. A single failure is often a network blip
-  the next tick fixes, so `1` or `2` is usually the kinder setting.
+  cycle. A single failure is nearly always a blip that the bridge's own
+  [early retry](#how-syncing-works) fixes two minutes later, so `2` is the
+  kinder setting. Use `2` rather than `1` because Kuma's own deadline check
+  also uses up a retry when it lands while the monitor is pending: with `1`, an
+  unlucky check between a failure and its successful retry pages you anyway.
+  With `2`, and a **Heartbeat Retry Interval** of 10 minutes or more, a
+  failure followed by a working retry never pages, and a failed retry followed
+  by a failed scheduled cycle always does.
 - **Resend Interval** decides whether a problem that *stays* broken keeps
   reminding you. Kuma only notifies on changes (up→down, down→up), so without
   this you get exactly one notification per outage.
@@ -573,6 +579,14 @@ can't tell the bridge that a note was edited, so the only way to find out is to
 ask it for the changes themselves — and that request *is* the expensive step the
 schedule exists to space out. If you want edits made in Obsidian to reach GitHub
 faster, shorten `CRON_SCHEDULE`.
+
+**A failed cycle is retried once, two minutes later.** Nearly every failure is
+a blip: Obsidian Sync stalling on a connection, or GitHub failing a fetch. The
+next attempt works, so it doesn't wait out the whole schedule. If the retry
+fails too, the next attempt waits for `CRON_SCHEDULE` (and gets its own
+retry), so a real outage costs at most two attempts per interval rather than
+one a minute. The log says `starting cycle (retrying the failed
+cycle)`.
 
 **To sync right now**, whatever the schedule says:
 
