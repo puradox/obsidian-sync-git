@@ -647,6 +647,7 @@ Watch what's happening with `docker compose logs -f`;
 | `ALERT: submodule … no deploy key` | A folder shared as a submodule has no key, so it isn't being pushed. Set the setting the alert names — see [Sharing a folder as a git submodule](#sharing-a-folder-as-a-git-submodule). |
 | `ALERT: submodule … listed in .gitmodules but … is not a submodule pointer` | `.gitmodules` was edited by hand. Add the folder with `git submodule add` in a clone and merge that. |
 | `ALERT: submodule … origin/main moved its pointer` | A merged pull request pointed the folder at commits your notes didn't have; they were combined with your notes winning. Normal and handled. |
+| `git fetch failed: …` or `git ls-remote failed: …` | The bridge couldn't reach GitHub, and the rest of the line is the reason ssh gave. `connect to host … timed out` means nothing answered; `timed out during banner exchange` means the connection was accepted and then went quiet; `Permission denied` means the deploy key. One that clears by itself was a network blip. |
 | `heartbeat rejected ... (HTTP 404 ...)` | The push URL is wrong, or its monitor was deleted or **paused** — a paused monitor looks identical to a healthy quiet one. |
 | `heartbeat to ... failed` | The bridge can't reach your monitor. Syncing is unaffected; only the reporting is. |
 | Uptime Kuma flaps between up and down | Its **Heartbeat Interval** is too close to `CRON_SCHEDULE` — a healthy bridge is idle between cycles. Use roughly 2× your sync interval. |

@@ -28,6 +28,20 @@ func (r *repo) out(args ...string) (string, error) {
 	return strings.TrimRight(stdout.String(), "\n"), err
 }
 
+// outWhy is out for commands that talk to a remote, where the failure itself is
+// worth reporting: on error, why says what went wrong (see failureCause).
+func (r *repo) outWhy(args ...string) (stdout, why string, err error) {
+	cmd := exec.Command("git", append([]string{"-C", r.dir}, args...)...)
+	cmd.Stdin = nil
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err = cmd.Run(); err != nil {
+		why = failureCause(errBuf.String(), err)
+	}
+	return strings.TrimRight(outBuf.String(), "\n"), why, err
+}
+
 // run runs git with its output passed through to ours, like the script's
 // un-redirected commands (rebase, push, ...), so their diagnostics land in
 // `docker logs` next to the bridge's own lines.
@@ -130,13 +144,14 @@ func (r *repo) recoverInterrupted(ctx string) bool {
 	return true
 }
 
-// fetchBranch fetches origin/<branch>. Network failure -> false (retry next
-// tick). Fetching only that branch skips every other remote branch (PR
+// fetchBranch fetches origin/<branch>. Failure -> false (retry next tick),
+// logged with the cause git or ssh gave. Fetching only that branch skips every other remote branch (PR
 // branches), which the bridge never reads — but that refspec also fails when
 // the remote simply has no such branch yet (pre-first-push), so disambiguate
 // before failing.
 func (r *repo) fetchBranch(branch, ctx string) bool {
-	if r.quiet("fetch", "--prune", "origin", branch) == nil {
+	_, why, err := r.outWhy("fetch", "--prune", "origin", branch)
+	if err == nil {
 		return true
 	}
 	heads, err := r.out("ls-remote", "--heads", "origin", branch)
@@ -144,9 +159,9 @@ func (r *repo) fetchBranch(branch, ctx string) bool {
 		if heads == "" {
 			return true // empty remote: nothing to fetch; push creates the branch
 		}
-		logErr("git fetch failed%s although origin has a %s branch — deferring to next tick", ctxOn(ctx), branch)
+		logErr("git fetch failed%s although origin has a %s branch: %s — deferring to next tick", ctxOn(ctx), branch, why)
 	} else {
-		logErr("git fetch failed (network?)%s — deferring to next tick", ctxOn(ctx))
+		logErr("git fetch failed%s: %s — deferring to next tick", ctxOn(ctx), why)
 	}
 	return false
 }
@@ -181,10 +196,7 @@ func (r *repo) remoteHeadAt(remote, branch string, timeout time.Duration) (strin
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("git ls-remote timed out after %s", timeout)
 		}
-		if detail := lastLine(stderr.String()); detail != "" {
-			return "", fmt.Errorf("git ls-remote failed: %s", detail)
-		}
-		return "", fmt.Errorf("git ls-remote failed: %w", err)
+		return "", fmt.Errorf("git ls-remote failed: %s", failureCause(stderr.String(), err))
 	}
 	for _, line := range strings.Split(stdout.String(), "\n") {
 		sha, name, ok := strings.Cut(strings.TrimSpace(line), "\t")
@@ -227,16 +239,57 @@ func (r *repo) remoteMovedAt(remote, branch string, timeout time.Duration) (bool
 	return remoteSHA != "" && remoteSHA != local, nil
 }
 
-// lastLine is the final non-blank line of s, for quoting a command's own
-// diagnostic in an error without replaying its whole output.
-func lastLine(s string) string {
-	lines := strings.Split(strings.TrimSpace(s), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if l := strings.TrimSpace(lines[i]); l != "" {
-			return l
+// remoteBoilerplate is what git and ssh print around a failed connection
+// whatever went wrong. Git's advice comes last, so quoting only the final line
+// of stderr would report "and the repository exists." for every failure.
+var remoteBoilerplate = []string{
+	"fatal: Could not read from remote repository.",
+	"Please make sure you have the correct access rights",
+	"and the repository exists.",
+	"Warning: Permanently added ",
+}
+
+// failureCause reduces a failed git command's stderr to one line saying what
+// went wrong. Every line that isn't boilerplate is kept, because the ones ssh
+// prints tell apart failures that otherwise look the same:
+//
+//	ssh: connect to host ... Connection timed out  (nothing answered)
+//	Connection timed out during banner exchange    (accepted, then silence)
+//	ssh: connect to host ... Connection refused    (actively turned away)
+//
+// If only boilerplate was printed its first line is used, and if nothing was,
+// err itself.
+func failureCause(stderr string, err error) string {
+	var causes []string
+	first := ""
+	for _, l := range strings.Split(stderr, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		if first == "" {
+			first = l
+		}
+		if !isRemoteBoilerplate(l) {
+			causes = append(causes, l)
 		}
 	}
-	return ""
+	if len(causes) > 0 {
+		return strings.Join(causes, "; ")
+	}
+	if first != "" {
+		return first
+	}
+	return err.Error()
+}
+
+func isRemoteBoilerplate(line string) bool {
+	for _, b := range remoteBoilerplate {
+		if strings.HasPrefix(line, b) {
+			return true
+		}
+	}
+	return false
 }
 
 // commitWorkingTree commits whatever is in the working tree ("vault wins"
