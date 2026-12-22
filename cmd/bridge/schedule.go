@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -35,6 +36,17 @@ import (
 // minute is already a failure worth reporting.
 const probeTimeout = 60 * time.Second
 
+// retryAfter is how soon a failed cycle gets its one early retry, counted from
+// when that cycle started. Nearly every failure in practice is transient: an
+// `ob sync` stalled on a half-open connection to the sync server, or a fetch
+// that hit a GitHub blip. The next attempt succeeds, and making it wait out
+// the whole floor interval turns a one-minute hiccup into a fifteen-minute
+// outage that the uptime monitor sees. Two minutes is long enough for a blip
+// to clear and short enough that the retry lands well inside any sensible
+// monitor's retry window. Not configurable, like probeTimeout: anything that
+// needs tuning here is better solved by the floor itself.
+const retryAfter = 2 * time.Minute
+
 // cycleTrigger is why a tick decided to run a full cycle — triggerNone when it
 // decided not to. The value is the phrase logged when the cycle starts.
 type cycleTrigger string
@@ -45,6 +57,7 @@ const (
 	triggerForced    cycleTrigger = "forced with --now"
 	triggerScheduled cycleTrigger = "scheduled"
 	triggerRemote    cycleTrigger = "origin/main moved"
+	triggerRetry     cycleTrigger = "retrying the failed cycle"
 )
 
 // trigger is the phrase for a cycle started because this submodule's remote
@@ -106,18 +119,25 @@ func probeRemotes(cfg config, outer *repo) (cycleTrigger, error) {
 // every tick after a failure read "overdue" and start another cycle: a retry
 // storm at POLL_INTERVAL, each attempt burning up to two OB_SYNC_TIMEOUTs and
 // pushing another `down` beat at the uptime monitor. Gating on the attempt
-// reproduces exactly the pre-adaptive cadence — one try per floor interval,
-// pass or fail.
+// keeps the floor's cadence — one scheduled try per floor interval, pass or
+// fail.
+//
+// The one exception is a single early retry. A cycle that fails gets one more
+// attempt retryAfter later; if that retry fails too (lastWasRetry), only the
+// floor may start the next one. So a persistent failure costs at most two
+// attempts, and two `down` beats, per floor interval rather than one per tick,
+// while the transient failure that is nearly every failure in practice heals
+// in minutes instead of waiting out the floor.
 //
 // The remote-moved path additionally requires the previous cycle to have
 // SUCCEEDED. A failed cycle may never have reached the fetch that advances
 // a remote-tracking ref, so the probe would keep answering "moved" and
 // re-trigger every tick for as long as the failure lasts. While the last cycle
-// is failing, only the floor may start the next one.
+// is failing, only the floor or the one retry may start the next one.
 //
 // The probe answers with the trigger naming what moved (triggerNone: nothing),
 // so the cycle's first log line says which remote it is running for.
-func decideCycle(now, lastAttempt, lastSuccess time.Time, floor time.Duration, forced bool, probe func() (cycleTrigger, error)) cycleTrigger {
+func decideCycle(now, lastAttempt, lastSuccess time.Time, lastWasRetry bool, floor time.Duration, forced bool, probe func() (cycleTrigger, error)) cycleTrigger {
 	if forced {
 		return triggerForced
 	}
@@ -131,6 +151,9 @@ func decideCycle(now, lastAttempt, lastSuccess time.Time, floor time.Duration, f
 		return triggerScheduled
 	}
 	if lastSuccess.Before(lastAttempt) {
+		if !lastWasRetry && now.Sub(lastAttempt) >= retryAfter {
+			return triggerRetry
+		}
 		return triggerNone
 	}
 	what, err := probe()
@@ -146,6 +169,19 @@ func decideCycle(now, lastAttempt, lastSuccess time.Time, floor time.Duration, f
 		return triggerNone
 	}
 	return what
+}
+
+// attemptWasRetry reports whether the attempt marker records an early retry.
+// The marker holds the timestamp and the trigger of the cycle that wrote it;
+// only this one question is ever asked of its contents. A marker that can't
+// be read, or was written by an older image that recorded no trigger, reads
+// as "not a retry", which costs at most one extra early retry.
+func attemptWasRetry(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(b), string(triggerRetry))
 }
 
 // markerTime is a marker file's modification time, or the zero time if it is
