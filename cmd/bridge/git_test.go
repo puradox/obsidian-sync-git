@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -99,18 +100,58 @@ func TestRemoteHeadUnreachable(t *testing.T) {
 	}
 }
 
-func TestLastLine(t *testing.T) {
-	cases := map[string]string{
-		"":                      "",
-		"  \n \n":               "",
-		"one":                   "one",
-		"one\ntwo\n":            "two",
-		"fatal: nope\n\n\n":     "fatal: nope",
-		"warn\nfatal: really\n": "fatal: really",
+// The stderr samples are what git 2.39 and OpenSSH 9.2 (the image's versions)
+// really print for each failure.
+func TestFailureCause(t *testing.T) {
+	const advice = "fatal: Could not read from remote repository.\n\n" +
+		"Please make sure you have the correct access rights\nand the repository exists.\n"
+	cases := []struct{ name, stderr, want string }{
+		{"silent", "", "exit status 128"},
+		{"blank", "  \n \n", "exit status 128"},
+		{"one line", "fatal: nope\n\n", "fatal: nope"},
+		{"only boilerplate", advice, "fatal: Could not read from remote repository."},
+		{"nothing answered",
+			"ssh: connect to host github.com port 22: Connection timed out\r\n" + advice,
+			"ssh: connect to host github.com port 22: Connection timed out"},
+		{"accepted, then silence",
+			"Connection timed out during banner exchange\r\nConnection to 127.0.0.1 port 2299 timed out\r\n" + advice,
+			"Connection timed out during banner exchange; Connection to 127.0.0.1 port 2299 timed out"},
+		{"no access",
+			"Warning: Permanently added 'github.com' (ED25519) to the list of known hosts.\r\ngit@github.com: Permission denied (publickey).\r\n" + advice,
+			"git@github.com: Permission denied (publickey)."},
 	}
-	for in, want := range cases {
-		if got := lastLine(in); got != want {
-			t.Errorf("lastLine(%q) = %q, want %q", in, got, want)
+	for _, c := range cases {
+		if got := failureCause(c.stderr, errors.New("exit status 128")); got != c.want {
+			t.Errorf("%s: failureCause = %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// Both places that ask origin something must pass ssh's own words on: the
+// cycle's fetch (whose log line becomes the heartbeat message) and the probe.
+func TestRemoteFailuresNameTheCause(t *testing.T) {
+	const cause = "ssh: connect to host example.invalid port 22: Connection timed out"
+	root := t.TempDir()
+	ssh := filepath.Join(root, "ssh")
+	if err := os.WriteFile(ssh, []byte("#!/bin/sh\necho '"+cause+"' >&2\nexit 255\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_SSH_COMMAND", ssh)
+	t.Setenv("GIT_SSH_VARIANT", "ssh")
+	work := filepath.Join(root, "work")
+	git(t, root, "init", "-q", "-b", "main", work)
+	git(t, work, "remote", "add", "origin", "git@example.invalid:x/y.git")
+	r := &repo{dir: work}
+
+	prev := lastProblem
+	t.Cleanup(func() { lastProblem = prev })
+	if r.fetchBranch("main", "") {
+		t.Fatal("fetchBranch succeeded against a dead remote")
+	}
+	if want := "git fetch failed: " + cause + " — deferring to next tick"; lastProblem != want {
+		t.Errorf("fetch logged %q, want %q", lastProblem, want)
+	}
+	if _, err := r.remoteHead("main", probeTimeout); err == nil || err.Error() != "git ls-remote failed: "+cause {
+		t.Errorf("probe error = %v, want it to end in %q", err, cause)
 	}
 }
